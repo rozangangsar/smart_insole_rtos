@@ -118,6 +118,6 @@ void app_main(void)
         }
         printf("SCAN_SUMMARY round=%u ACK=%u NACK=%u TIMEOUT=%u OTHER=%u FDC=%u BMI160=%u\n",
             round, detected, nacks, timeouts, other, fdc_count, bmi_count);
-        vTaskDelay(pdMS_TO_TICKS(5000));
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }

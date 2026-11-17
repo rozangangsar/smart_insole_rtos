@@ -1,4 +1,4 @@
-ï»¿#include <stdio.h>
+﻿#include <stdio.h>
 #include <stdbool.h>
 #include <assert.h>
 #include <inttypes.h>
@@ -66,8 +66,8 @@ static uint8_t selected_drive[2][4] = {
     {20, 17, 23, 20}, // LEFT repeat idle sweep 2026-11-05; loaded validation pending.
     {15, 21, 20, 21},
 #else
-    {22, 27, 29, 24}, // RIGHT tuned drive codes.
-    {20, 24, 28, 27}, // 0x2B CH0..CH3.
+    {20, 17, 23, 20}, // RIGHT experiment: match LEFT drive codes to compare IMU stability.
+    {15, 21, 20, 21}, // 0x2B CH0..CH3.
 #endif
 };
 
@@ -565,7 +565,7 @@ void app_main(void)
             }
             print_us += esp_timer_get_time() - print_start_us;
         }
-        if (!imu_ready && esp_timer_get_time() >= imu_retry_at) {
+        if (!FDC_IDLE_TUNING && !imu_ready && esp_timer_get_time() >= imu_retry_at) {
             for (uint8_t address = 0x68; address <= 0x69; address++) {
                 esp_err_t error = init_imu(address);
                 printf("IMU_INIT address=0x%02X result=%s\n", address, esp_err_to_name(error));

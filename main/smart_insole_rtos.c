@@ -75,6 +75,8 @@ static uint32_t udp_boot_id;
 #define FDC_BASELINE_FRAMES 30
 #define FSR_COUNT 8
 #define IMU_COUNT 6
+// Set to 1 to restore BMI160 initialization and sampling on both feet.
+#define INSOLE_IMU_ENABLED 0
 
 // Both insoles: GPIO13 to GND, internal pull-up, active LOW.
 #define MODE_BUTTON_GPIO GPIO_NUM_13
@@ -185,11 +187,11 @@ static uint16_t crc16_ccitt(const void *data, size_t length)
 
 static const uint8_t selected_drive[2][4] = {
 #ifdef INSOLE_SIDE_LEFT
-    {20, 17, 23, 20}, // LEFT repeat drive sweep 2026-11-05, verified idle at 50 Hz.
-    {15, 21, 20, 21},
+    {24, 28, 28, 22}, // LEFT idle sweep 2026-11-17; loaded validation pending.
+    {19, 19, 23, 23},
 #else
-    {22, 27, 29, 24}, // RIGHT tuned drive codes.
-    {20, 24, 28, 27},
+    {26, 18, 28, 20}, // RIGHT idle sweep 2026-11-17; loaded validation pending.
+    {22, 23, 27, 24},
 #endif
 };
 
@@ -432,7 +434,8 @@ static void initialise_fdc(void)
         ESP_LOGI(TAG, "FDC 0x%02X %s", 0x2a + board,
                  fdc_ready[board] ? "ready" : esp_err_to_name(error));
     }
-    initialise_imu();
+    if (INSOLE_IMU_ENABLED) initialise_imu();
+    else ESP_LOGI(TAG, "BMI160 acquisition disabled (pressure-only)");
 }
 
 static void read_fdc_frame(uint32_t raw[FSR_COUNT], bool valid[FSR_COUNT])
@@ -461,7 +464,7 @@ static void read_fdc_frame(uint32_t raw[FSR_COUNT], bool valid[FSR_COUNT])
         if (error == ESP_OK) error = fdc_set_sleep(address, false);
         for (uint8_t ch = 0; ch < 4 && error == ESP_OK; ch++) {
 #ifdef INSOLE_SIDE_LEFT
-            const uint8_t index = (1 - board) * 4 + ch;
+            const uint8_t index = board * 4 + ch;
 #else
             // RIGHT physical labels are reversed relative to the previous packet order.
             const uint8_t index = board * 4 + (3 - ch);
@@ -481,6 +484,20 @@ static void read_fdc_frame(uint32_t raw[FSR_COUNT], bool valid[FSR_COUNT])
             fdc_ready[board] = false;
             fdc_retry_at[board] = esp_timer_get_time() + 5000000;
         }
+    }
+    // Physical location -> previously displayed channel, operator press test 2026-11-17.
+#ifdef INSOLE_SIDE_LEFT
+    const uint8_t source_indices[8] = {3, 2, 1, 0, 7, 6, 5, 4};
+#else
+    const uint8_t source_indices[8] = {7, 6, 5, 4, 3, 2, 1, 0};
+#endif
+    uint32_t previous_raw[8];
+    bool previous_valid[8];
+    memcpy(previous_raw, raw, sizeof(previous_raw));
+    memcpy(previous_valid, valid, sizeof(previous_valid));
+    for (unsigned i = 0; i < 8; i++) {
+        raw[i] = previous_raw[source_indices[i]];
+        valid[i] = previous_valid[source_indices[i]];
     }
 }
 
@@ -647,8 +664,13 @@ static void sensor_task(void *arg)
             sample.pressure[ch] = pressure_from_raw(ch, raw[ch], valid[ch]);
             if (valid[ch]) sample.sensor_valid_mask |= (1u << ch);
         }
-        if (!imu_ready) initialise_imu();
-        read_imu(sample.imu, &sample.imu_valid);
+        if (INSOLE_IMU_ENABLED) {
+            if (!imu_ready) initialise_imu();
+            read_imu(sample.imu, &sample.imu_valid);
+        } else {
+            memset(sample.imu, 0, sizeof(sample.imu));
+            sample.imu_valid = false;
+        }
 
         if (current_mode == MODE_BLE && xQueueSend(sample_queue, &sample, 0) != pdPASS && seq % 100 == 0) {
             ESP_LOGW(TAG, "BLE queue full, sample dropped");
