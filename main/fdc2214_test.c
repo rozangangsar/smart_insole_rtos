@@ -1,4 +1,4 @@
-﻿#include <stdio.h>
+#include <stdio.h>
 #include <stdbool.h>
 #include <assert.h>
 #include <inttypes.h>
@@ -63,8 +63,8 @@ static uint8_t selected_drive[2][4] = {
     {0, 0, 0, 0},
     {0, 0, 0, 0},
 #elif defined(INSOLE_SIDE_LEFT)
-    {20, 17, 23, 20}, // LEFT repeat idle sweep 2026-11-05; loaded validation pending.
-    {15, 21, 20, 21},
+    {24, 23, 26, 21}, // LEFT idle sweep 2026-12-05
+    {19, 17, 24, 20},
 #else
     {20, 17, 23, 20}, // RIGHT experiment: match LEFT drive codes to compare IMU stability.
     {15, 21, 20, 21}, // 0x2B CH0..CH3.
