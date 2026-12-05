@@ -12,3 +12,7 @@ __pycache__/
 main/wifi_credentials.local.h
 .vscode/
 .idea/
+
+/main/pair_factory.h
+
+/share/pairing-D07/

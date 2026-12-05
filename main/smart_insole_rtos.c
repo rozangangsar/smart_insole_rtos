@@ -12,6 +12,7 @@
 
 #include "driver/gpio.h"
 #include "driver/i2c.h"
+#include "lwip/tcp.h"
 #include "cJSON.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_event.h"
@@ -35,7 +36,12 @@
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 
+#if __has_include("wifi_credentials.h")
 #include "wifi_credentials.h"
+#else
+#define WIFI_SSID ""
+#define WIFI_PASS ""
+#endif
 #define HOST_IP "255.255.255.255"
 #define UDP_COLLECTOR_PORT 9000
 static uint32_t udp_boot_id;
@@ -90,7 +96,7 @@ static const char *TAG = "SMART_INSOLE";
 
 typedef enum {
     MODE_BLE = 0,
-    MODE_UDP = 1,
+    MODE_WIFI = 1,
 } operating_mode_t;
 
 typedef struct {
@@ -141,7 +147,8 @@ typedef struct __attribute__((packed)) {
 #define BLE_SYNC_RESPONSE 0x02
 
 static QueueHandle_t sample_queue;
-static QueueHandle_t udp_queue;
+static QueueHandle_t network_queue;
+static QueueHandle_t collector_addresses;
 static int udp_socket = -1;
 static EventGroupHandle_t wifi_event_group;
 static EventGroupHandle_t sensor_ready_event;
@@ -185,10 +192,34 @@ static uint16_t crc16_ccitt(const void *data, size_t length)
     return crc;
 }
 
+static ble_sensor_packet_t encode_sample(const sensor_sample_t *sample)
+{
+    ble_sensor_packet_t packet = {
+        .magic = BLE_PACKET_MAGIC,
+        .version = BLE_PROTOCOL_VERSION,
+        .side = DEVICE_SIDE_ID,
+        .flags = BLE_FLAG_IMU | (sample->sensor_valid_mask != 0xff ? 0x02 : 0) | (!sample->imu_valid ? 0x04 : 0)
+            | ((sample->sensor_valid_mask & 0x0f) != 0x0f ? 0x08 : 0)
+            | ((sample->sensor_valid_mask & 0xf0) != 0xf0 ? 0x10 : 0),
+        .fsr_count = FSR_COUNT,
+        .payload_length = sizeof(ble_sensor_packet_t),
+        .seq = sample->seq,
+        .timestamp_us = sample->timestamp_us,
+    };
+    for (int ch = 0; ch < FSR_COUNT; ch++) {
+        packet.pressure[ch] = sample->pressure[ch];
+    }
+    for (int i = 0; i < IMU_COUNT; i++) {
+        packet.imu[i] = sample->imu[i];
+    }
+    packet.crc16 = crc16_ccitt(&packet, sizeof(packet) - sizeof(packet.crc16));
+    return packet;
+}
+
 static const uint8_t selected_drive[2][4] = {
 #ifdef INSOLE_SIDE_LEFT
-    {24, 28, 28, 22}, // LEFT idle sweep 2026-11-17; loaded validation pending.
-    {19, 19, 23, 23},
+    {24, 23, 26, 21}, // LEFT idle sweep 2026-12-05; loaded validation pending.
+    {19, 17, 24, 20},
 #else
     {26, 18, 28, 20}, // RIGHT idle sweep 2026-11-17; loaded validation pending.
     {22, 23, 27, 24},
@@ -477,6 +508,14 @@ static void read_fdc_frame(uint32_t raw[FSR_COUNT], bool valid[FSR_COUNT])
                 raw[index] = 0;
             } else if (error == ESP_OK) {
                 valid[index] = true;
+                static uint16_t reads[2][4], warns[2][4];
+                reads[board][ch]++;
+                if ((flags[ch] & 0x1000) || ((status[ch] >> 14) == ch && (status[ch] & 0x0600)))
+                    warns[board][ch]++;
+                if (reads[board][ch] == 250) {
+                    ESP_LOGI(TAG, "AMPSTAT %02x %u %u/250", address, ch, warns[board][ch]);
+                    reads[board][ch] = warns[board][ch] = 0;
+                }
             }
         }
         if (fdc_set_sleep(address, true) != ESP_OK) error = ESP_ERR_INVALID_RESPONSE;
@@ -559,8 +598,8 @@ static void save_mode_and_restart(operating_mode_t next_mode)
     nvs_close(handle);
 
     ESP_LOGW(TAG, "Switching mode %s -> %s",
-             current_mode == MODE_BLE ? "BLE" : "UDP",
-             next_mode == MODE_BLE ? "BLE" : "UDP");
+             current_mode == MODE_BLE ? "BLE" : "TCP",
+             next_mode == MODE_BLE ? "BLE" : "TCP");
     vTaskDelay(pdMS_TO_TICKS(200));
     esp_restart();
 }
@@ -582,7 +621,7 @@ static operating_mode_t load_mode(void)
         return MODE_BLE;
     }
     ESP_ERROR_CHECK(err);
-    return stored_mode == MODE_UDP ? MODE_UDP : MODE_BLE;
+    return stored_mode == MODE_WIFI ? MODE_WIFI : MODE_BLE;
 }
 
 static void mode_button_task(void *arg)
@@ -621,7 +660,7 @@ static void mode_button_task(void *arg)
                 pressing = false;
                 release_pending = false;
                 if (held >= pdMS_TO_TICKS(MODE_HOLD_MS)) {
-                    operating_mode_t next = current_mode == MODE_BLE ? MODE_UDP : MODE_BLE;
+                    operating_mode_t next = current_mode == MODE_BLE ? MODE_WIFI : MODE_BLE;
                     save_mode_and_restart(next);
                 }
             }
@@ -630,6 +669,7 @@ static void mode_button_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
+
 
 static void mode_button_init(void)
 {
@@ -675,8 +715,8 @@ static void sensor_task(void *arg)
         if (current_mode == MODE_BLE && xQueueSend(sample_queue, &sample, 0) != pdPASS && seq % 100 == 0) {
             ESP_LOGW(TAG, "BLE queue full, sample dropped");
         }
-        if (current_mode == MODE_UDP && xQueueSend(udp_queue, &sample, 0) != pdPASS && seq % 100 == 0) {
-            ESP_LOGW(TAG, "UDP queue full, sample dropped");
+        if (current_mode == MODE_WIFI && xQueueSend(network_queue, &sample, 0) != pdPASS && seq % 100 == 0) {
+            ESP_LOGW(TAG, "Network queue full, sample dropped");
         }
 
         if (seq % 300 == 0) {
@@ -703,8 +743,8 @@ static void sensor_task(void *arg)
 static void start_sensor_task(void)
 {
     sample_queue = xQueueCreate(64, sizeof(sensor_sample_t));
-    udp_queue = xQueueCreate(64, sizeof(sensor_sample_t));
-    if (sample_queue == NULL || udp_queue == NULL) {
+    network_queue = xQueueCreate(64, sizeof(sensor_sample_t));
+    if (sample_queue == NULL || network_queue == NULL) {
         ESP_LOGE(TAG, "Failed to create sample queues");
         return;
     }
@@ -739,8 +779,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     }
 }
 
-static void wifi_init_sta(void)
+static void wifi_init(void)
 {
+    if (wifi_event_group) return;
     wifi_event_group = xEventGroupCreate();
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -754,16 +795,33 @@ static void wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
         IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL, NULL));
 
+}
+
+static void wifi_init_sta(void)
+{
+    wifi_init();
     wifi_config_t wifi_config = {
         .sta = {
             .ssid = WIFI_SSID,
             .password = WIFI_PASS,
         },
     };
+    nvs_handle_t h;
+    if (nvs_open("insole_wifi", NVS_READONLY, &h) == ESP_OK) {
+        size_t len = sizeof(wifi_config.sta);
+        wifi_sta_config_t saved;
+        if (nvs_get_blob(h, "station", &saved, &len) == ESP_OK && len == sizeof(saved))
+            wifi_config.sta = saved;
+        nvs_close(h);
+    }
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    if (!wifi_config.sta.ssid[0]) {
+        ESP_LOGW(TAG, "No station configured. Use BLE settings to configure Wi-Fi.");
+        return;
+    }
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_LOGI(TAG, "Connecting to Wi-Fi SSID: %s", WIFI_SSID);
+    ESP_LOGI(TAG, "Connecting to configured Wi-Fi");
 }
 
 static void udp_sync_task(void *arg)
@@ -780,6 +838,10 @@ static void udp_sync_task(void *arg)
                                 (struct sockaddr *)&source, &source_length);
         if (received <= 0) {
             vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        if (received == 7 && memcmp(request, "SI-TCP1", 7) == 0) {
+            if (collector_addresses) xQueueOverwrite(collector_addresses, &source);
             continue;
         }
         request[received] = '\0';
@@ -810,7 +872,7 @@ static void udp_sync_task(void *arg)
     }
 }
 
-static void udp_sender_task(void *arg)
+static void tcp_sender_task(void *arg)
 {
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
     if (sock < 0) {
@@ -818,6 +880,8 @@ static void udp_sender_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
+    collector_addresses = xQueueCreate(1, sizeof(struct sockaddr_in));
+    assert(collector_addresses);
     int broadcast = 1;
     setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast));
     struct sockaddr_in local = {
@@ -838,62 +902,81 @@ static void udp_sender_task(void *arg)
         .sin_family = AF_INET,
         .sin_port = htons(UDP_COLLECTOR_PORT),
     };
-    sensor_sample_t sample;
-
-    ESP_LOGI(TAG, "UDP 8 FDC + IMU (%s): %s:%d", DEVICE_SIDE, HOST_IP,
-             UDP_COLLECTOR_PORT);
-
-    while (true) {
-        if (xQueueReceive(udp_queue, &sample, portMAX_DELAY) != pdPASS) {
-            continue;
-        }
-
-        char pressure_json[96] = {0};
-        char raw_json[128] = {0};
-        char imu_json[64] = "null";
-        int p_off = 0, r_off = 0, i_off = 0;
-        for (int ch = 0; ch < FSR_COUNT; ch++) {
-            p_off += snprintf(pressure_json + p_off,
-                              sizeof(pressure_json) - p_off, "%s%u",
-                              ch ? "," : "", sample.pressure[ch]);
-            r_off += snprintf(raw_json + r_off, sizeof(raw_json) - r_off,
-                              "%s%" PRIu32, ch ? "," : "", sample.raw[ch]);
-        }
-        if (sample.imu_valid) {
-            imu_json[0] = '\0';
-            for (int i = 0; i < IMU_COUNT; i++) {
-                i_off += snprintf(imu_json + i_off, sizeof(imu_json) - i_off,
-                                  "%s%d", i ? "," : "", sample.imu[i]);
+    if (udp_socket < 0) {
+        close(sock);
+        vTaskDelete(NULL);
+        return;
+    }
+    for (;;) {
+        struct sockaddr_in peer;
+        xQueueReset(collector_addresses);
+        sendto(sock, "SI-DISC1", 8, 0, (struct sockaddr *)&destination, sizeof(destination));
+        if (xQueueReceive(collector_addresses, &peer, pdMS_TO_TICKS(1500)) != pdPASS) continue;
+        int stream = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (stream < 0) continue;
+        struct timeval timeout = {.tv_sec = 2};
+        setsockopt(stream, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+        if (connect(stream, (struct sockaddr *)&peer, sizeof(peer)) == 0) {
+            int enabled = 1;
+            setsockopt(stream, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
+            xQueueReset(network_queue);
+            sensor_sample_t sample;
+            bool connected = true;
+            while (connected && xQueueReceive(network_queue, &sample, portMAX_DELAY) == pdPASS) {
+                ble_sensor_packet_t packet = encode_sample(&sample);
+                size_t offset = 0;
+                while (offset < sizeof(packet)) {
+                    int bytes = send(stream, ((char *)&packet) + offset, sizeof(packet) - offset, 0);
+                    if (bytes <= 0) { connected = false; break; }
+                    offset += bytes;
+                }
             }
         }
-
-        char json_payload[768];
-        int length = snprintf(json_payload, sizeof(json_payload),
-            "{\"v\":1,\"type\":\"sample\",\"foot\":\"%s\","
-            "\"device_id\":\"%s\",\"boot_id\":\"%08" PRIx32 "\","
-            "\"seq\":%" PRIu32 ",\"sample_index\":%" PRIu32 ","
-            "\"t_us\":%" PRIi64 ",\"fs_hz\":%d,"
-            "\"pressure\":[%s],\"raw\":[%s],\"imu\":[%s],\"sensor_valid_mask\":%u,\"imu_valid\":%s}",
-            DEVICE_SIDE_ID == 0 ? "left" : "right", BLE_DEVICE_NAME,
-            udp_boot_id, sample.seq, sample.seq, sample.timestamp_us,
-            FDC_DECLARED_HZ, pressure_json, raw_json, imu_json, sample.sensor_valid_mask,
-            sample.imu_valid ? "true" : "false");
-
-        int result = sendto(sock, json_payload, length, 0,
-                            (struct sockaddr *)&destination,
-                            sizeof(destination));
-        if (result < 0 && sample.seq % 100 == 0) {
-            ESP_LOGE(TAG, "UDP send failed");
-        }
+        close(stream);
     }
 }
 
-static void start_udp_mode(void)
+static void start_tcp_mode(void)
 {
-    ESP_LOGI(TAG, "UDP transport starting");
+    ESP_LOGI(TAG, "TCP sample transport starting");
     wifi_init_sta();
-    xTaskCreatePinnedToCore(udp_sender_task, "udp_sender", 4096,
+    xTaskCreatePinnedToCore(tcp_sender_task, "tcp_sender", 4096,
                             NULL, 4, NULL, 0);
+}
+
+static const ble_uuid128_t wifi_uuid = BLE_UUID128_INIT(
+    0x33,0x6f,0x56,0x9c,0x7d,0x2a,0x94,0x9f,0x69,0x4f,0x8e,0x5f,0x61,0x68,0xb1,0x44);
+#include "pair_transport.inc"
+
+static void network_setup_task(void *arg)
+{
+    wifi_config_t candidate;
+    for (;;) {
+        if (xQueueReceive(profile_queue, &candidate, portMAX_DELAY) != pdTRUE) continue;
+        wifi_config_t previous = {0};
+        bool restore = current_mode == MODE_WIFI && esp_wifi_get_config(WIFI_IF_STA, &previous)==ESP_OK;
+        esp_wifi_stop();
+        xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
+        bool started = esp_wifi_set_config(WIFI_IF_STA, &candidate) == ESP_OK && esp_wifi_start() == ESP_OK;
+        bool ok = started && (xEventGroupWaitBits(wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdFALSE,
+                    pdMS_TO_TICKS(15000)) & WIFI_CONNECTED_BIT);
+        if (started && (current_mode == MODE_BLE || !ok)) esp_wifi_stop();
+        if (ok) {
+            nvs_handle_t h;
+            ok = nvs_open("insole_wifi", NVS_READWRITE, &h) == ESP_OK;
+            if (ok) {
+                ok = nvs_set_blob(h, "station", &candidate.sta, sizeof(candidate.sta)) == ESP_OK && nvs_commit(h) == ESP_OK;
+                nvs_close(h);
+            }
+        }
+        memset(&candidate, 0, sizeof(candidate));
+        if (!ok && restore) {
+            esp_wifi_stop();
+            esp_wifi_set_config(WIFI_IF_STA, &previous);
+            esp_wifi_start();
+        }
+        wifi_outcome = ok ? 1 : 0;
+    }
 }
 
 static int ble_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
@@ -945,6 +1028,11 @@ static const struct ble_gatt_svc_def ble_services[] = {
                          BLE_GATT_CHR_F_WRITE_NO_RSP |
                          BLE_GATT_CHR_F_NOTIFY,
             },
+            {
+                .uuid = &wifi_uuid.u,
+                .access_cb = secure_access,
+                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_READ,
+            },
             {0},
         },
     },
@@ -966,6 +1054,7 @@ static int ble_gap_event(struct ble_gap_event *event, void *arg)
         break;
 
     case BLE_GAP_EVENT_DISCONNECT:
+        pair_close();
         ble_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         ble_notify_enabled = false;
         ESP_LOGI(TAG, "BLE disconnected");
@@ -1050,25 +1139,7 @@ static void ble_sender_task(void *arg)
             continue;
         }
 
-        ble_sensor_packet_t packet = {
-            .magic = BLE_PACKET_MAGIC,
-            .version = BLE_PROTOCOL_VERSION,
-            .side = DEVICE_SIDE_ID,
-            .flags = BLE_FLAG_IMU | (sample.sensor_valid_mask != 0xff ? 0x02 : 0) | (!sample.imu_valid ? 0x04 : 0)
-                | ((sample.sensor_valid_mask & 0x0f) != 0x0f ? 0x08 : 0)
-                | ((sample.sensor_valid_mask & 0xf0) != 0xf0 ? 0x10 : 0),
-            .fsr_count = FSR_COUNT,
-            .payload_length = sizeof(ble_sensor_packet_t),
-            .seq = sample.seq,
-            .timestamp_us = sample.timestamp_us,
-        };
-        for (int ch = 0; ch < FSR_COUNT; ch++) {
-            packet.pressure[ch] = sample.pressure[ch];
-        }
-        for (int i = 0; i < IMU_COUNT; i++) {
-            packet.imu[i] = sample.imu[i];
-        }
-        packet.crc16 = crc16_ccitt(&packet, sizeof(packet) - sizeof(packet.crc16));
+        ble_sensor_packet_t packet = encode_sample(&sample);
 
         struct os_mbuf *buffer =
             ble_hs_mbuf_from_flat(&packet, sizeof(packet));
@@ -1087,7 +1158,13 @@ static void start_ble_mode(void)
 {
     ESP_LOGI(TAG, "BLE transport starting (%s)", DEVICE_SIDE);
     ESP_ERROR_CHECK(nimble_port_init());
-    ble_att_set_preferred_mtu(64);
+    ble_att_set_preferred_mtu(517);
+    wifi_init();
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    profile_queue = xQueueCreate(1, sizeof(wifi_config_t));
+    assert(profile_queue);
+    BaseType_t created = xTaskCreate(network_setup_task, "wifi_setup", 4096, NULL, 4, NULL);
+    assert(created == pdPASS);
     ble_hs_cfg.reset_cb = ble_on_reset;
     ble_hs_cfg.sync_cb = ble_on_sync;
 
@@ -1101,7 +1178,7 @@ static void start_ble_mode(void)
     assert(rc == 0);
 
     nimble_port_freertos_init(ble_host_task);
-    xTaskCreatePinnedToCore(ble_sender_task, "ble_sender", 4096,
+    if (current_mode == MODE_BLE) xTaskCreatePinnedToCore(ble_sender_task, "ble_sender", 4096,
                             NULL, 4, NULL, 0);
 }
 
@@ -1118,7 +1195,7 @@ void app_main(void)
 
     current_mode = load_mode();
     ESP_LOGI(TAG, "Mode=%s side=%s button=GPIO13 hold=2000ms then release",
-             current_mode == MODE_BLE ? "BLE" : "UDP", DEVICE_SIDE);
+             current_mode == MODE_BLE ? "BLE" : "TCP", DEVICE_SIDE);
     ESP_LOGI(TAG, "FDC isolated=1 target=%dHz RCOUNT=%d SETTLECOUNT=%d I2C=%d; boot unloaded for baseline",
              FDC_DECLARED_HZ, FDC_RCOUNT, FDC_SETTLECOUNT, FDC_I2C_HZ);
     mode_button_init();
@@ -1129,6 +1206,6 @@ void app_main(void)
     xEventGroupWaitBits(sensor_ready_event, BIT0, pdFALSE, pdTRUE,
                         portMAX_DELAY);
 
-    if (current_mode == MODE_BLE) start_ble_mode();
-    else start_udp_mode();
+    start_ble_mode();
+    if (current_mode == MODE_WIFI) start_tcp_mode();
 }
