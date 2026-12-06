@@ -148,6 +148,11 @@ typedef struct __attribute__((packed)) {
 
 static QueueHandle_t sample_queue;
 static QueueHandle_t network_queue;
+static volatile uint32_t network_drops;
+typedef struct {
+    struct sockaddr_in addr;
+    uint8_t session[8];
+} collector_t;
 static QueueHandle_t collector_addresses;
 static int udp_socket = -1;
 static EventGroupHandle_t wifi_event_group;
@@ -715,8 +720,9 @@ static void sensor_task(void *arg)
         if (current_mode == MODE_BLE && xQueueSend(sample_queue, &sample, 0) != pdPASS && seq % 100 == 0) {
             ESP_LOGW(TAG, "BLE queue full, sample dropped");
         }
-        if (current_mode == MODE_WIFI && xQueueSend(network_queue, &sample, 0) != pdPASS && seq % 100 == 0) {
-            ESP_LOGW(TAG, "Network queue full, sample dropped");
+        if (current_mode == MODE_WIFI) {
+            ble_sensor_packet_t frame = encode_sample(&sample);
+            if (xQueueSend(network_queue, &frame, 0) != pdPASS) network_drops++;
         }
 
         if (seq % 300 == 0) {
@@ -743,7 +749,7 @@ static void sensor_task(void *arg)
 static void start_sensor_task(void)
 {
     sample_queue = xQueueCreate(64, sizeof(sensor_sample_t));
-    network_queue = xQueueCreate(64, sizeof(sensor_sample_t));
+    network_queue = xQueueCreate(current_mode == MODE_WIFI ? 512 : 1, sizeof(ble_sensor_packet_t));
     if (sample_queue == NULL || network_queue == NULL) {
         ESP_LOGE(TAG, "Failed to create sample queues");
         return;
@@ -785,7 +791,8 @@ static void wifi_init(void)
     wifi_event_group = xEventGroupCreate();
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
+    esp_netif_t *station = esp_netif_create_default_wifi_sta();
+    ESP_ERROR_CHECK(esp_netif_set_hostname(station, "smart-insole"));
 
     wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&config));
@@ -840,8 +847,11 @@ static void udp_sync_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        if (received == 7 && memcmp(request, "SI-TCP1", 7) == 0) {
-            if (collector_addresses) xQueueOverwrite(collector_addresses, &source);
+        if ((received == 15 && !memcmp(request,"SI-TCP2",7)) ||
+            (received == 7 && !memcmp(request,"SI-TCP1",7))) {
+            collector_t target = {.addr = source};
+            if (received == 15) memcpy(target.session, request+7, 8);
+            if (collector_addresses) xQueueOverwrite(collector_addresses, &target);
             continue;
         }
         request[received] = '\0';
@@ -880,7 +890,7 @@ static void tcp_sender_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    collector_addresses = xQueueCreate(1, sizeof(struct sockaddr_in));
+    collector_addresses = xQueueCreate(1, sizeof(collector_t));
     assert(collector_addresses);
     int broadcast = 1;
     setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast));
@@ -907,28 +917,64 @@ static void tcp_sender_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
+    collector_t previous = {0};
+    static ble_sensor_packet_t batch[28];
+    size_t pending = 0;
     for (;;) {
-        struct sockaddr_in peer;
+        collector_t peer;
         xQueueReset(collector_addresses);
-        sendto(sock, "SI-DISC1", 8, 0, (struct sockaddr *)&destination, sizeof(destination));
-        if (xQueueReceive(collector_addresses, &peer, pdMS_TO_TICKS(1500)) != pdPASS) continue;
+        sendto(sock, "SI-DISC2", 8, 0, (struct sockaddr *)&destination, sizeof(destination));
+        if (xQueueReceive(collector_addresses, &peer, pdMS_TO_TICKS(750)) != pdPASS) {
+            sendto(sock, "SI-DISC1", 8, 0, (struct sockaddr *)&destination,sizeof(destination));
+            if (xQueueReceive(collector_addresses,&peer,pdMS_TO_TICKS(750)) != pdPASS) continue;
+        }
         int stream = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (stream < 0) continue;
-        struct timeval timeout = {.tv_sec = 2};
+        struct timeval timeout = {.tv_sec = 10};
         setsockopt(stream, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-        if (connect(stream, (struct sockaddr *)&peer, sizeof(peer)) == 0) {
-            int enabled = 1;
-            setsockopt(stream, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
-            xQueueReset(network_queue);
-            sensor_sample_t sample;
+        if (connect(stream, (struct sockaddr *)&peer.addr, sizeof(peer.addr)) == 0) {
+            // Leave TCP coalescing enabled to avoid exhausting lwIP segments on small frames.
+            ESP_LOGI(TAG, "TCP connected");
+            const uint8_t legacy[8] = {0};
+            if (!memcmp(peer.session, legacy, 8) || memcmp(peer.session, previous.session, 8) ||
+                peer.addr.sin_addr.s_addr != previous.addr.sin_addr.s_addr || peer.addr.sin_port != previous.addr.sin_port) {
+                xQueueReset(network_queue);
+                pending = 0;
+            }
+            previous = peer;
+            uint32_t sent = 0;
+            const uint32_t drops_before = network_drops;
             bool connected = true;
-            while (connected && xQueueReceive(network_queue, &sample, portMAX_DELAY) == pdPASS) {
-                ble_sensor_packet_t packet = encode_sample(&sample);
-                size_t offset = 0;
-                while (offset < sizeof(packet)) {
-                    int bytes = send(stream, ((char *)&packet) + offset, sizeof(packet) - offset, 0);
-                    if (bytes <= 0) { connected = false; break; }
+            while (connected) {
+                size_t count = pending;
+                if (!count) {
+                    if (xQueueReceive(network_queue,batch,portMAX_DELAY) != pdPASS) continue;
+                    count = 1;
+                }
+                // Combine small writes while bounding the aggregation delay to 40 ms.
+                TickType_t start = xTaskGetTickCount();
+                while (count < 3) {
+                    TickType_t elapsed = xTaskGetTickCount() - start;
+                    TickType_t limit = pdMS_TO_TICKS(40);
+                    if (elapsed >= limit || xQueueReceive(network_queue, &batch[count], limit - elapsed) != pdPASS) break;
+                    count++;
+                }
+                while (count < sizeof(batch)/sizeof(batch[0]) && xQueueReceive(network_queue, &batch[count], 0) == pdPASS) count++;
+                size_t offset = 0, length = count * sizeof(batch[0]);
+                while (offset < length) {
+                    int bytes = send(stream, ((char *)batch) + offset, length - offset, 0);
+                    if (bytes <= 0) { ESP_LOGW(TAG, "TCP send failed errno=%d", errno); connected = false; break; }
                     offset += bytes;
+                }
+                size_t complete = offset / sizeof(batch[0]);
+                pending = count - complete;
+                if (pending) memmove(batch, batch+complete, pending*sizeof(batch[0]));
+                if (connected) {
+                    uint32_t previous = sent;
+                    sent += count;
+                    if (previous / 250 != sent / 250)
+                        ESP_LOGI(TAG, "TCP sent=%" PRIu32 " dropped=%" PRIu32 " queued=%u",
+                                 sent, network_drops - drops_before, (unsigned)uxQueueMessagesWaiting(network_queue));
                 }
             }
         }
@@ -940,6 +986,7 @@ static void start_tcp_mode(void)
 {
     ESP_LOGI(TAG, "TCP sample transport starting");
     wifi_init_sta();
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     xTaskCreatePinnedToCore(tcp_sender_task, "tcp_sender", 4096,
                             NULL, 4, NULL, 0);
 }

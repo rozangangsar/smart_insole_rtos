@@ -19,15 +19,14 @@ static int bench_socket(int kind)
 
 static void bench_run(int fd, const struct sockaddr_in *peer)
 {
-    sensor_sample_t sample;
+    ble_sensor_packet_t frame;
     uint32_t first=0, taken=0, sent=0;
     xQueueReset(network_queue);
-    while (xQueueReceive(network_queue,&sample,pdMS_TO_TICKS(2000)) == pdPASS) {
-        if (!taken) first=sample.seq;
-        uint32_t slot=sample.seq-first;
+    while (xQueueReceive(network_queue,&frame,pdMS_TO_TICKS(2000)) == pdPASS) {
+        if (!taken) first=frame.seq;
+        uint32_t slot=frame.seq-first;
         if (slot >= TRIAL_SLOTS) break;
         taken++;
-        ble_sensor_packet_t frame=encode_sample(&sample);
         if (peer) {
             if (sendto(fd,&frame,sizeof(frame),0,(const struct sockaddr *)peer,sizeof(*peer)) == sizeof(frame)) sent++;
         } else {
