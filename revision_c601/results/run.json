@@ -1,0 +1,98 @@
+{
+  "source": "ae82978511eb5245628b472217e332def9f86d736e6703a9167b91e51ed0c3ce",
+  "parameters": {
+    "id": "pressure-v2",
+    "samplingRateHz": 50,
+    "windowFrames": 100,
+    "strideFrames": 25,
+    "maxGapNs": 100000000,
+    "maxRepairs": 10,
+    "minActivePerFoot": 2,
+    "minSpanCounts": 40.0,
+    "minObservedFrames": 500,
+    "minWindows": 10,
+    "minCoveragePercent": 80
+  },
+  "candidates": [
+    [
+      "fixed_strict_all",
+      false,
+      false,
+      "fixed"
+    ],
+    [
+      "rms_strict_all",
+      false,
+      false,
+      "rms"
+    ],
+    [
+      "rms_repair_all",
+      true,
+      false,
+      "rms"
+    ],
+    [
+      "rms_strict_motion",
+      false,
+      true,
+      "rms"
+    ],
+    [
+      "fixed",
+      true,
+      true,
+      "fixed"
+    ],
+    [
+      "z_score",
+      true,
+      true,
+      "z"
+    ],
+    [
+      "minmax",
+      true,
+      true,
+      "minmax"
+    ],
+    [
+      "robust",
+      true,
+      true,
+      "robust"
+    ],
+    [
+      "z_scaled",
+      true,
+      true,
+      "z_scaled"
+    ],
+    [
+      "rms",
+      true,
+      true,
+      "rms"
+    ]
+  ],
+  "seedOffsets": [
+    0,
+    10,
+    20,
+    30,
+    40,
+    50,
+    60,
+    70,
+    80,
+    90
+  ],
+  "foldOrder": "CDAB",
+  "torch": "2.10.0+cpu",
+  "numpy": "2.5.4",
+  "python": "3.12.14",
+  "threads": 2,
+  "platform": "Windows-11-10.0.26300-SP0",
+  "runtime_sha256": "c6517b7873f7ac62e202c0b31ae28020eaf0193f1c8b5ad66dca04f1fde9ebc4",
+  "pipeline_sha256": "7919c934f82e4606efd4eb8642e1ce5ce855b58c82ff0a3dc8d096e855283b2a"
+}
