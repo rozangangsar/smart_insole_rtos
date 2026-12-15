@@ -1,0 +1,3 @@
+# Keep model and training source fingerprints reproducible across platforms.
+*.py text eol=lf
+results/deployment/pressure15.json text eol=crlf
