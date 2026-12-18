@@ -140,6 +140,16 @@ typedef struct __attribute__((packed)) {
     int64_t device_timestamp_us;
 } ble_sync_response_t;
 
+#define BLE_CLOCK_V2 2
+typedef struct __attribute__((packed)) {
+    uint8_t opcode;
+    uint8_t version;
+    uint16_t request_id;
+    int64_t received_us;
+    int64_t sent_us;
+} ble_clock_v2_t;
+_Static_assert(sizeof(ble_clock_v2_t) == 20, "BLE clock response size");
+
 #define BLE_PACKET_MAGIC 0x5349
 #define BLE_PROTOCOL_VERSION 1
 #define BLE_FLAG_IMU 0x01
@@ -1029,6 +1039,7 @@ static void network_setup_task(void *arg)
 static int ble_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
                            struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
+    const int64_t received_us = esp_timer_get_time();
     if (attr_handle != ble_control_handle ||
         ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) {
         return 0;
@@ -1039,8 +1050,20 @@ static int ble_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
     int rc = ble_hs_mbuf_to_flat(ctxt->om, &request, sizeof(request), &length);
     if (rc != 0 || length != sizeof(request) ||
         request.opcode != BLE_SYNC_REQUEST ||
-        request.version != BLE_PROTOCOL_VERSION) {
+        (request.version != BLE_PROTOCOL_VERSION && request.version != BLE_CLOCK_V2)) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+
+    if (request.version == BLE_CLOCK_V2) {
+        ble_clock_v2_t clock_reply = {
+            .opcode = BLE_SYNC_RESPONSE, .version = BLE_CLOCK_V2,
+            .request_id = request.request_id, .received_us = received_us,
+        };
+        clock_reply.sent_us = esp_timer_get_time();
+        struct os_mbuf *reply = ble_hs_mbuf_from_flat(&clock_reply, sizeof(clock_reply));
+        if (!reply) return BLE_ATT_ERR_INSUFFICIENT_RES;
+        ble_gatts_notify_custom(conn_handle, ble_control_handle, reply);
+        return 0;
     }
 
     ble_sync_response_t response = {
